@@ -1,10 +1,11 @@
-param(
+﻿param(
     [string]$GiteeOwner = "yuexuecheng",
     [string]$RepoName = "claude-desktop-mirror",
     [string]$GitHubRepo = "Yuexuecheng/claude-desktop-mirror",
     [switch]$Force,
     [switch]$SkipCode,
-    [switch]$GitHubOnly
+    [switch]$GitHubOnly,
+    [switch]$AllowAppVersionMismatch
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,6 +27,14 @@ function Get-ToolPath {
 function Get-Sha256 {
     param([string]$Path)
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+}
+
+function Convert-AppVersion {
+    param([string]$Version)
+    if (($Version -split '\.').Count -eq 3) {
+        return [version]("$Version.0")
+    }
+    return [version]$Version
 }
 
 function Assert-File {
@@ -125,10 +134,14 @@ function Get-Manifest {
     param([string]$Tag)
     if (-not $GitHubOnly) {
         $url = "https://gitee.com/$GiteeOwner/$RepoName/releases/download/$Tag/gitee-manifest-v2.json"
+        $manifestPath = Join-Path $work "gitee-manifest-v2.json"
         try {
-            $response = Invoke-WebRequest -Uri $url -TimeoutSec 60
+            if (Test-Path -LiteralPath $manifestPath) {
+                Remove-Item -LiteralPath $manifestPath -Force
+            }
+            Invoke-Download -Url $url -Destination $manifestPath
             return [PSCustomObject]@{
-                Data = ($response.Content | ConvertFrom-Json)
+                Data = (Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json)
                 Url = $url
                 Tag = $Tag
             }
@@ -310,6 +323,19 @@ else {
     $url = "https://github.com/$GitHubRepo/releases/download/$tag/target.json"
     Invoke-Download -Url $url -Destination $targetPath
     $target = Get-Content -Raw -LiteralPath $targetPath | ConvertFrom-Json
+}
+
+$installedApp = Get-AppxPackage -Name "AnthropicPBC.Claude" -ErrorAction SilentlyContinue |
+    Sort-Object Version -Descending |
+    Select-Object -First 1
+if (-not $installedApp) {
+    throw "Microsoft Store 版 Claude Desktop 未安装"
+}
+$installedVersion = Convert-AppVersion -Version $installedApp.Version.ToString()
+$targetVersion = Convert-AppVersion -Version $target.app_version
+if ($installedVersion -ne $targetVersion -and -not $AllowAppVersionMismatch) {
+    Write-Host "已安装的 Claude Desktop 版本为 $installedVersion，镜像版本为 $targetVersion；等待微软商店更新后再补装组件"
+    exit 0
 }
 
 $bundle = Join-Path $env:LOCALAPPDATA "Claude-3p\vm_bundles\claudevm.bundle"
