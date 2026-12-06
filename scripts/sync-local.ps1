@@ -356,6 +356,21 @@ if (Test-Path -LiteralPath $vmMarker) {
         $vmReady = $false
     }
 }
+if (-not $vmReady) {
+    $originReady = $true
+    foreach ($entry in $target.vm.files.PSObject.Properties) {
+        $fileName = $entry.Name
+        $originPath = Join-Path $bundle ".$fileName.origin"
+        if (
+            -not (Test-Path -LiteralPath (Join-Path $bundle $fileName)) -or
+            -not (Test-Path -LiteralPath $originPath) -or
+            (Get-Content -Raw -LiteralPath $originPath).Trim() -ne $target.vm.sha
+        ) {
+            $originReady = $false
+        }
+    }
+    $vmReady = $originReady
+}
 
 $win = $target.code_platforms.'win32-x64'
 $linux = $target.code_platforms.'linux-x64'
