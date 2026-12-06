@@ -1,0 +1,75 @@
+name: sync-claude-components
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 下载 Claude Desktop 最新安装包
+        run: |
+          curl -fL --retry 5 --retry-delay 10 --retry-all-errors \
+            --connect-timeout 30 \
+            -o claude.msix \
+            "https://api.anthropic.com/api/desktop/win32/x64/msix/latest/redirect"
+          ls -lh claude.msix
+
+      - name: 解析当前组件版本和校验值
+        run: |
+          python scripts/extract_target.py --msix claude.msix --output target.json
+          python scripts/build_download_list.py
+          VM_SHA=$(python -c "import json; print(json.load(open('target.json'))['vm']['sha'])")
+          CODE_VERSION=$(python -c "import json; print(json.load(open('target.json'))['code_version'])")
+          TAG="claude-${VM_SHA:0:8}-cc-${CODE_VERSION}"
+          echo "VM_SHA=$VM_SHA" >> "$GITHUB_ENV"
+          echo "CODE_VERSION=$CODE_VERSION" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: 检查是否已有相同 Release
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 下载官方组件
+        if: steps.existing.outputs.exists != 'true'
+        run: |
+          mkdir -p dist
+          while IFS=$'\t' read -r filename url checksum; do
+            echo "=== $filename"
+            curl -fL --retry 5 --retry-delay 10 --retry-all-errors \
+              --connect-timeout 30 -C - \
+              -o "dist/$filename" "$url"
+            echo "$checksum  dist/$filename" | sha256sum -c -
+          done < downloads.tsv
+          cp target.json SHA256SUMS.txt dist/
+          ls -lh dist
+
+      - name: 发布到 GitHub Release
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --title "Claude Desktop $TAG" \
+            --notes "Anthropic official components verified by SHA256. VM=${VM_SHA}; Claude Code=${CODE_VERSION}." \
+            --latest=false
