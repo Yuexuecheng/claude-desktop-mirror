@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 
 import requests
@@ -34,25 +35,58 @@ def request_json(session, method, path, **kwargs):
         raise RuntimeError(f"{method} {path} returned invalid JSON") from None
 
 
-def upload_file(session, owner: str, repo_name: str, release_id: int, path: Path):
+def upload_file(
+    session,
+    owner: str,
+    repo_name: str,
+    release_id: int,
+    path: Path,
+    retries: int = 5,
+):
     url = f"{API}/repos/{owner}/{repo_name}/releases/{release_id}/attach_files"
-    try:
-        with path.open("rb") as stream:
-            response = session.post(
-                url,
-                files={"file": (path.name, stream)},
-                timeout=(30, 900),
+    for attempt in range(1, retries + 1):
+        try:
+            with path.open("rb") as stream:
+                response = session.post(
+                    url,
+                    files={"file": (path.name, stream)},
+                    timeout=(30, 1800),
+                )
+        except requests.RequestException as error:
+            if attempt == retries:
+                raise RuntimeError(
+                    f"Upload {path.name} failed after {retries} attempts: "
+                    f"{type(error).__name__}"
+                ) from None
+            delay = 10 * attempt
+            print(
+                f"Upload {path.name} failed ({type(error).__name__}); "
+                f"retrying in {delay}s"
             )
-    except requests.RequestException as error:
-        raise RuntimeError(
-            f"Upload {path.name} failed: {type(error).__name__}"
-        ) from None
-    if response.status_code >= 400:
-        raise RuntimeError(
-            f"Upload {path.name} returned HTTP {response.status_code}: "
-            f"{redact(response.text, getattr(session, 'redact_token', ''))}"
-        )
-    return response.json()
+            time.sleep(delay)
+            continue
+
+        if response.status_code in (429, 500, 502, 503, 504):
+            if attempt == retries:
+                raise RuntimeError(
+                    f"Upload {path.name} returned HTTP {response.status_code} "
+                    f"after {retries} attempts"
+                )
+            delay = 10 * attempt
+            print(
+                f"Upload {path.name} returned HTTP {response.status_code}; "
+                f"retrying in {delay}s"
+            )
+            time.sleep(delay)
+            continue
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Upload {path.name} returned HTTP {response.status_code}: "
+                f"{redact(response.text, getattr(session, 'redact_token', ''))}"
+            )
+        return response.json()
+
+    raise RuntimeError(f"Upload {path.name} failed")
 
 
 def main() -> None:
