@@ -100,6 +100,7 @@ def main() -> None:
     )
     parser.add_argument("--repo-name", default="claude-desktop-mirror")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--metadata-only", action="store_true")
     args = parser.parse_args()
 
     token = os.environ.get("GITEE_TOKEN", "").strip()
@@ -143,6 +144,8 @@ def main() -> None:
     branch = repo.get("default_branch", "master")
     release_by_group = {}
     for group, group_info in groups.items():
+        if args.metadata_only and group != "main":
+            continue
         release_tag = group_info.get("tag", args.tag)
         release = request_json(
             session,
@@ -178,10 +181,14 @@ def main() -> None:
     if manifest:
         for file_info in manifest.get("files", {}).values():
             for part in file_info.get("parts", []):
+                if args.metadata_only and part.get("size", 0) > 1024 * 1024:
+                    continue
                 group = part.get("group", "main")
                 required_by_group.setdefault(group, []).append(part["name"])
 
     for group in groups:
+        if group not in release_by_group:
+            continue
         if release_by_group[group] is None:
             continue
         release_id = release_by_group[group]["id"]

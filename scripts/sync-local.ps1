@@ -221,9 +221,27 @@ function Get-SourceFile {
     }
 
     if (-not $giteeComplete) {
-        $url = "https://github.com/$GitHubRepo/releases/download/$Tag/$Name"
-        Write-Host "Downloading GitHub fallback $Name"
-        Invoke-Download -Url $url -Destination $cachePath
+        $githubUrl = "https://github.com/$GitHubRepo/releases/download/$Tag/$Name"
+        $urls = @(
+            "https://ghfast.top/$githubUrl",
+            "https://gh-proxy.com/$githubUrl",
+            $githubUrl
+        )
+        $downloaded = $false
+        foreach ($url in $urls) {
+            try {
+                Write-Host "Downloading fallback $Name from $url"
+                Invoke-Download -Url $url -Destination $cachePath
+                $downloaded = $true
+                break
+            }
+            catch {
+                Write-Warning "Fallback download failed: $Name"
+            }
+        }
+        if (-not $downloaded) {
+            throw "All download fallbacks failed: $Name"
+        }
     }
     Assert-File -Path $cachePath -Sha256 $Sha256 -Size $Size
 }

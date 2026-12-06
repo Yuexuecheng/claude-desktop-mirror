@@ -98,7 +98,7 @@ jobs:
             --output gitee_assets \
             --tag "$TAG"
 
-      - name: 从 GitHub 自动同步到 Gitee
+      - name: 从 GitHub 自动同步清单到 Gitee
         env:
           GITEE_OWNER: yuexuecheng
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
@@ -110,4 +110,5 @@ jobs:
           python scripts/publish_gitee.py \
             --tag "$TAG" \
             --assets gitee_assets \
-            --manifest gitee_assets/gitee-manifest-v2.json
+            --manifest gitee_assets/gitee-manifest-v2.json \
+            --metadata-only
