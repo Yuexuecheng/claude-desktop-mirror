@@ -1,6 +1,7 @@
 param(
     [string]$Repo = "Yuexuecheng/claude-desktop-mirror",
-    [switch]$Force
+    [switch]$Force,
+    [switch]$SkipCode
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,6 +41,19 @@ function Assert-File {
     }
 }
 
+function Invoke-Download {
+    param(
+        [string]$Url,
+        [string]$Destination
+    )
+    & curl.exe -L --fail --show-error --retry 5 --retry-delay 5 `
+        --retry-all-errors --connect-timeout 30 -C - `
+        -o $Destination $Url
+    if ($LASTEXITCODE -ne 0) {
+        throw "Download failed: $Url"
+    }
+}
+
 $gh = Get-ToolPath -Name "gh" -Fallbacks @("C:\Program Files\GitHub CLI\gh.exe")
 $zstd = Get-ToolPath -Name "zstd" -Fallbacks @(
     "E:\ProgramData\anaconda3\Library\bin\zstd.exe",
@@ -60,28 +74,29 @@ if (-not $release) {
 }
 $tag = $release.tag_name
 Write-Host "Using mirror release: $tag"
+$downloadBase = "https://github.com/$Repo/releases/download/$tag"
 
 $targetPath = Join-Path $work "target.json"
-if ($Force -or -not (Test-Path -LiteralPath $targetPath)) {
-    & $gh release download $tag --repo $Repo --pattern "target.json" --dir $work --clobber
-    if ($LASTEXITCODE -ne 0) {
-        throw "Unable to download target.json"
-    }
+if ($Force -and (Test-Path -LiteralPath $targetPath)) {
+    Remove-Item -LiteralPath $targetPath -Force
 }
+Invoke-Download -Url "$downloadBase/target.json" -Destination $targetPath
 $target = Get-Content -Raw -LiteralPath $targetPath | ConvertFrom-Json
 
 $assets = @()
-$win = $target.code_platforms.'win32-x64'
-$linux = $target.code_platforms.'linux-x64'
-$assets += [PSCustomObject]@{
-    Name = "claude-win32-x64-$($target.code_version).zst"
-    Sha256 = $win.checksum
-    Size = [long]$win.size
-}
-$assets += [PSCustomObject]@{
-    Name = "claude-linux-x64-$($target.code_version).zst"
-    Sha256 = $linux.checksum
-    Size = [long]$linux.size
+if (-not $SkipCode) {
+    $win = $target.code_platforms.'win32-x64'
+    $linux = $target.code_platforms.'linux-x64'
+    $assets += [PSCustomObject]@{
+        Name = "claude-win32-x64-$($target.code_version).zst"
+        Sha256 = $win.checksum
+        Size = [long]$win.size
+    }
+    $assets += [PSCustomObject]@{
+        Name = "claude-linux-x64-$($target.code_version).zst"
+        Sha256 = $linux.checksum
+        Size = [long]$linux.size
+    }
 }
 foreach ($entry in $target.vm.files.PSObject.Properties) {
     $assets += [PSCustomObject]@{
@@ -105,10 +120,7 @@ foreach ($asset in $assets) {
     }
     if (-not $valid) {
         Write-Host "Downloading $($asset.Name)"
-        & $gh release download $tag --repo $Repo --pattern $asset.Name --dir $cache --clobber
-        if ($LASTEXITCODE -ne 0) {
-            throw "Download failed: $($asset.Name)"
-        }
+        Invoke-Download -Url "$downloadBase/$($asset.Name)" -Destination $path
         Assert-File -Path $path -Sha256 $asset.Sha256 -Size $asset.Size
     }
 }
@@ -116,41 +128,43 @@ foreach ($asset in $assets) {
 Get-Process claude -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 2
 
-$winRaw = Join-Path $work "claude.exe"
-$linuxRaw = Join-Path $work "claude"
-& $zstd -d -f -q (Join-Path $cache "claude-win32-x64-$($target.code_version).zst") -o $winRaw
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to decompress Windows Claude Code"
-}
-& $zstd -d -f -q (Join-Path $cache "claude-linux-x64-$($target.code_version).zst") -o $linuxRaw
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to decompress Linux Claude Code"
-}
-
-$winSha = Get-Sha256 -Path $winRaw
-$linuxSha = Get-Sha256 -Path $linuxRaw
-$winSize = (Get-Item -LiteralPath $winRaw).Length
-$linuxSize = (Get-Item -LiteralPath $linuxRaw).Length
-
-$winDir = Join-Path $env:LOCALAPPDATA "Claude-3p\claude-code\$($target.code_version)\$($win.checksum.Substring(0, 12))"
-$linuxDir = Join-Path $env:LOCALAPPDATA "Claude-3p\claude-code-vm\$($target.code_version)"
-New-Item -ItemType Directory -Path $winDir, $linuxDir -Force | Out-Null
-Copy-Item -LiteralPath $winRaw -Destination (Join-Path $winDir "claude.exe") -Force
-Copy-Item -LiteralPath $linuxRaw -Destination (Join-Path $linuxDir "claude") -Force
-
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-foreach ($entry in @(
-    @{ Dir = $winDir; Compressed = $win.checksum; RawSha = $winSha; RawSize = $winSize },
-    @{ Dir = $linuxDir; Compressed = $linux.checksum; RawSha = $linuxSha; RawSize = $linuxSize }
-)) {
-    $payload = @{ sha256 = $entry.RawSha; size = $entry.RawSize } | ConvertTo-Json -Compress
-    [System.IO.File]::WriteAllText((Join-Path $entry.Dir ".payload"), $payload, $utf8)
-    [System.IO.File]::WriteAllText((Join-Path $entry.Dir ".verified"), $entry.Compressed, $utf8)
-}
+if (-not $SkipCode) {
+    $winRaw = Join-Path $work "claude.exe"
+    $linuxRaw = Join-Path $work "claude"
+    & $zstd -d -f -q (Join-Path $cache "claude-win32-x64-$($target.code_version).zst") -o $winRaw
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unable to decompress Windows Claude Code"
+    }
+    & $zstd -d -f -q (Join-Path $cache "claude-linux-x64-$($target.code_version).zst") -o $linuxRaw
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unable to decompress Linux Claude Code"
+    }
 
-$signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $winDir "claude.exe")
-if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Subject -notmatch "Anthropic") {
-    throw "Windows Claude Code signature validation failed"
+    $winSha = Get-Sha256 -Path $winRaw
+    $linuxSha = Get-Sha256 -Path $linuxRaw
+    $winSize = (Get-Item -LiteralPath $winRaw).Length
+    $linuxSize = (Get-Item -LiteralPath $linuxRaw).Length
+
+    $winDir = Join-Path $env:LOCALAPPDATA "Claude-3p\claude-code\$($target.code_version)\$($win.checksum.Substring(0, 12))"
+    $linuxDir = Join-Path $env:LOCALAPPDATA "Claude-3p\claude-code-vm\$($target.code_version)"
+    New-Item -ItemType Directory -Path $winDir, $linuxDir -Force | Out-Null
+    Copy-Item -LiteralPath $winRaw -Destination (Join-Path $winDir "claude.exe") -Force
+    Copy-Item -LiteralPath $linuxRaw -Destination (Join-Path $linuxDir "claude") -Force
+
+    foreach ($entry in @(
+        @{ Dir = $winDir; Compressed = $win.checksum; RawSha = $winSha; RawSize = $winSize },
+        @{ Dir = $linuxDir; Compressed = $linux.checksum; RawSha = $linuxSha; RawSize = $linuxSize }
+    )) {
+        $payload = @{ sha256 = $entry.RawSha; size = $entry.RawSize } | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText((Join-Path $entry.Dir ".payload"), $payload, $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $entry.Dir ".verified"), $entry.Compressed, $utf8)
+    }
+
+    $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $winDir "claude.exe")
+    if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Subject -notmatch "Anthropic") {
+        throw "Windows Claude Code signature validation failed"
+    }
 }
 
 $bundle = Join-Path $env:LOCALAPPDATA "Claude-3p\vm_bundles\claudevm.bundle"
