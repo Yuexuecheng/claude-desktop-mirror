@@ -64,6 +64,15 @@ jobs:
           cp target.json SHA256SUMS.txt dist/
           ls -lh dist
 
+      - name: 获取已有 GitHub Release 文件
+        if: steps.existing.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --dir dist --clobber
+          ls -lh dist
+
       - name: 发布到 GitHub Release
         if: steps.existing.outputs.exists != 'true'
         env:
@@ -73,3 +82,26 @@ jobs:
             --title "Claude Desktop $TAG" \
             --notes "Anthropic official components verified by SHA256. VM=${VM_SHA}; Claude Code=${CODE_VERSION}." \
             --latest=false
+
+      - name: 安装 Gitee 上传依赖
+        run: python -m pip install requests
+
+      - name: 生成 Gitee 分片
+        run: |
+          python scripts/prepare_gitee_assets.py \
+            --source dist \
+            --output gitee_assets \
+            --tag "$TAG"
+
+      - name: 发布到 Gitee
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "GITEE_TOKEN is not configured; skipping Gitee publish"
+            exit 0
+          fi
+          python scripts/publish_gitee.py \
+            --tag "$TAG" \
+            --assets gitee_assets
