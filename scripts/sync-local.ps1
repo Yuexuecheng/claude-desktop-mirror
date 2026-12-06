@@ -1,7 +1,10 @@
 param(
-    [string]$Repo = "Yuexuecheng/claude-desktop-mirror",
+    [string]$GiteeOwner = "yuexuecheng",
+    [string]$RepoName = "claude-desktop-mirror",
+    [string]$GitHubRepo = "Yuexuecheng/claude-desktop-mirror",
     [switch]$Force,
-    [switch]$SkipCode
+    [switch]$SkipCode,
+    [switch]$GitHubOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,6 +34,9 @@ function Assert-File {
         [string]$Sha256,
         [long]$Size
     )
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "File missing: $Path"
+    }
     $file = Get-Item -LiteralPath $Path
     if ($Size -gt 0 -and $file.Length -ne $Size) {
         throw "Size mismatch: $Path expected=$Size actual=$($file.Length)"
@@ -46,6 +52,8 @@ function Invoke-Download {
         [string]$Url,
         [string]$Destination
     )
+    $parent = Split-Path -Parent $Destination
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
     & curl.exe -L --fail --show-error --retry 5 --retry-delay 5 `
         --retry-all-errors --connect-timeout 30 -C - `
         -o $Destination $Url
@@ -54,7 +62,204 @@ function Invoke-Download {
     }
 }
 
-$gh = Get-ToolPath -Name "gh" -Fallbacks @("C:\Program Files\GitHub CLI\gh.exe")
+function Get-Json {
+    param([string]$Url)
+    $headers = @{ "User-Agent" = "ClaudeDesktopMirror" }
+    return Invoke-RestMethod -Uri $Url -Headers $headers -TimeoutSec 60
+}
+
+function Get-Collection {
+    param([object]$Value)
+    if ($null -eq $Value) {
+        return @()
+    }
+    $items = @($Value)
+    if ($items.Count -eq 1 -and $items[0].PSObject.Properties["value"]) {
+        return @($items[0].value)
+    }
+    return $items
+}
+
+function Get-LatestTag {
+    if (-not $GitHubOnly) {
+        try {
+            $releases = Get-Collection -Value (
+                Get-Json -Url "https://gitee.com/api/v5/repos/$GiteeOwner/$RepoName/releases?per_page=100"
+            )
+            $candidate = $releases |
+                Where-Object {
+                    $_.tag_name -match '^claude-[0-9a-f]{8}-cc-\d' -and
+                    $_.tag_name -notmatch '-vm-\d+$'
+                } |
+                Sort-Object created_at -Descending |
+                Select-Object -First 1
+            if ($candidate) {
+                return [PSCustomObject]@{ Tag = $candidate.tag_name; Source = "Gitee" }
+            }
+        }
+        catch {
+            Write-Warning "Gitee 版本列表读取失败，将尝试 GitHub"
+        }
+    }
+
+    try {
+        $releases = Get-Collection -Value (
+            Get-Json -Url "https://api.github.com/repos/$GitHubRepo/releases?per_page=100"
+        )
+        $candidate = $releases |
+            Where-Object { $_.tag_name -match '^claude-[0-9a-f]{8}-cc-\d' } |
+            Sort-Object published_at -Descending |
+            Select-Object -First 1
+        if ($candidate) {
+            return [PSCustomObject]@{ Tag = $candidate.tag_name; Source = "GitHub" }
+        }
+    }
+    catch {
+        Write-Warning "GitHub 版本列表读取失败"
+    }
+
+    throw "无法读取镜像版本列表"
+}
+
+function Get-Manifest {
+    param([string]$Tag)
+    if (-not $GitHubOnly) {
+        $url = "https://gitee.com/$GiteeOwner/$RepoName/releases/download/$Tag/gitee-manifest-v2.json"
+        try {
+            $response = Invoke-WebRequest -Uri $url -TimeoutSec 60
+            return [PSCustomObject]@{
+                Data = ($response.Content | ConvertFrom-Json)
+                Url = $url
+                Tag = $Tag
+            }
+        }
+        catch {
+            Write-Warning "Gitee 清单读取失败，将尝试 GitHub 直下"
+        }
+    }
+    return $null
+}
+
+function Get-SourceFile {
+    param(
+        [string]$Name,
+        [string]$Sha256,
+        [long]$Size,
+        [string]$Tag,
+        [object]$Manifest
+    )
+
+    $cachePath = Join-Path $cache $Name
+    if (-not $Force -and (Test-Path -LiteralPath $cachePath)) {
+        try {
+            Assert-File -Path $cachePath -Sha256 $Sha256 -Size $Size
+            return
+        }
+        catch {
+            Remove-Item -LiteralPath $cachePath -Force
+        }
+    }
+
+    $giteeComplete = $false
+    if (-not $GitHubOnly -and $Manifest) {
+        $entry = $Manifest.files.PSObject.Properties[$Name]
+        if ($entry) {
+            $partDir = Join-Path $work "parts\$Name"
+            New-Item -ItemType Directory -Path $partDir -Force | Out-Null
+            $parts = @($entry.Value.parts)
+            $partPaths = @()
+            try {
+                foreach ($part in $parts) {
+                    $partPath = Join-Path $partDir $part.name
+                    if (-not (Test-Path -LiteralPath $partPath)) {
+                        $groupEntry = $Manifest.groups.PSObject.Properties[$part.group]
+                        if (-not $groupEntry) {
+                            throw "Manifest group not found: $($part.group)"
+                        }
+                        $groupTag = $groupEntry.Value.tag
+                        $url = "https://gitee.com/$GiteeOwner/$RepoName/releases/download/$groupTag/$($part.name)"
+                        Write-Host "Downloading Gitee part $($part.name)"
+                        Invoke-Download -Url $url -Destination $partPath
+                    }
+                    Assert-File -Path $partPath -Sha256 $part.checksum -Size ([long]$part.size)
+                    $partPaths += $partPath
+                }
+
+                $partial = "$cachePath.partial"
+                if (Test-Path -LiteralPath $partial) {
+                    Remove-Item -LiteralPath $partial -Force
+                }
+                $output = [System.IO.File]::Open(
+                    $partial,
+                    [System.IO.FileMode]::Create,
+                    [System.IO.FileAccess]::Write,
+                    [System.IO.FileShare]::None
+                )
+                try {
+                    foreach ($partPath in $partPaths) {
+                        $input = [System.IO.File]::OpenRead($partPath)
+                        try {
+                            $input.CopyTo($output)
+                        }
+                        finally {
+                            $input.Dispose()
+                        }
+                    }
+                }
+                finally {
+                    $output.Dispose()
+                }
+                Assert-File -Path $partial -Sha256 $Sha256 -Size $Size
+                Move-Item -LiteralPath $partial -Destination $cachePath -Force
+                $giteeComplete = $true
+                Remove-Item -LiteralPath $partDir -Recurse -Force
+            }
+            catch {
+                Write-Warning "Gitee 分片下载失败：$Name；将回退 GitHub 完整文件"
+            }
+        }
+    }
+
+    if (-not $giteeComplete) {
+        $url = "https://github.com/$GitHubRepo/releases/download/$Tag/$Name"
+        Write-Host "Downloading GitHub fallback $Name"
+        Invoke-Download -Url $url -Destination $cachePath
+    }
+    Assert-File -Path $cachePath -Sha256 $Sha256 -Size $Size
+}
+
+function Get-CodeAssets {
+    param([object]$Target)
+    $version = $Target.code_version
+    $win = $Target.code_platforms.'win32-x64'
+    $linux = $Target.code_platforms.'linux-x64'
+    return @(
+        [PSCustomObject]@{
+            Name = "claude-win32-x64-$version.zst"
+            Sha256 = $win.checksum
+            Size = [long]$win.size
+        },
+        [PSCustomObject]@{
+            Name = "claude-linux-x64-$version.zst"
+            Sha256 = $linux.checksum
+            Size = [long]$linux.size
+        }
+    )
+}
+
+function Get-VmAssets {
+    param([object]$Target)
+    $assets = @()
+    foreach ($entry in $Target.vm.files.PSObject.Properties) {
+        $assets += [PSCustomObject]@{
+            Name = $entry.Value.filename
+            Sha256 = $entry.Value.checksum
+            Size = [long]$entry.Value.size
+        }
+    }
+    return $assets
+}
+
 $zstd = Get-ToolPath -Name "zstd" -Fallbacks @(
     "E:\ProgramData\anaconda3\Library\bin\zstd.exe",
     "C:\ProgramData\anaconda3\Library\bin\zstd.exe"
@@ -64,72 +269,98 @@ $cache = Join-Path $env:LOCALAPPDATA "ClaudeMirror\cache"
 $work = Join-Path $env:LOCALAPPDATA "ClaudeMirror\work"
 New-Item -ItemType Directory -Path $cache, $work -Force | Out-Null
 
-$releaseJson = & $gh api "repos/$Repo/releases?per_page=1"
-if ($LASTEXITCODE -ne 0) {
-    throw "Unable to read mirror releases"
-}
-$release = ($releaseJson | ConvertFrom-Json)[0]
-if (-not $release) {
-    throw "No mirror release found"
-}
-$tag = $release.tag_name
-Write-Host "Using mirror release: $tag"
-$downloadBase = "https://github.com/$Repo/releases/download/$tag"
+$latest = Get-LatestTag
+$tag = $latest.Tag
+Write-Host "Using mirror release: $tag ($($latest.Source))"
+
+$manifestInfo = Get-Manifest -Tag $tag
+$manifest = if ($manifestInfo) { $manifestInfo.Data } else { $null }
 
 $targetPath = Join-Path $work "target.json"
-if ($Force -and (Test-Path -LiteralPath $targetPath)) {
-    Remove-Item -LiteralPath $targetPath -Force
+if ($manifest) {
+    $targetEntry = $manifest.files.PSObject.Properties["target.json"]
+    if (-not $targetEntry) {
+        throw "Manifest missing target.json"
+    }
+    Get-SourceFile -Name "target.json" `
+        -Sha256 $targetEntry.Value.checksum `
+        -Size ([long]$targetEntry.Value.size) `
+        -Tag $tag -Manifest $manifest
+    $target = Get-Content -Raw -LiteralPath (Join-Path $cache "target.json") | ConvertFrom-Json
 }
-Invoke-Download -Url "$downloadBase/target.json" -Destination $targetPath
-$target = Get-Content -Raw -LiteralPath $targetPath | ConvertFrom-Json
+else {
+    $url = "https://github.com/$GitHubRepo/releases/download/$tag/target.json"
+    Invoke-Download -Url $url -Destination $targetPath
+    $target = Get-Content -Raw -LiteralPath $targetPath | ConvertFrom-Json
+}
+
+$bundle = Join-Path $env:LOCALAPPDATA "Claude-3p\vm_bundles\claudevm.bundle"
+$vmMarker = Join-Path $bundle ".mirror-ready.json"
+$vmReady = $false
+if (Test-Path -LiteralPath $vmMarker) {
+    try {
+        $marker = Get-Content -Raw -LiteralPath $vmMarker | ConvertFrom-Json
+        $filesPresent = $true
+        foreach ($entry in $target.vm.files.PSObject.Properties) {
+            if (-not (Test-Path -LiteralPath (Join-Path $bundle $entry.Name))) {
+                $filesPresent = $false
+            }
+        }
+        $vmReady = $marker.vm_sha -eq $target.vm.sha -and $filesPresent
+    }
+    catch {
+        $vmReady = $false
+    }
+}
+
+$win = $target.code_platforms.'win32-x64'
+$linux = $target.code_platforms.'linux-x64'
+$winDir = Join-Path $env:LOCALAPPDATA "Claude-3p\claude-code\$($target.code_version)\$($win.checksum.Substring(0, 12))"
+$linuxDir = Join-Path $env:LOCALAPPDATA "Claude-3p\claude-code-vm\$($target.code_version)"
+$codeReady = $false
+if (-not $SkipCode) {
+    try {
+        $winVerified = Get-Content -Raw -LiteralPath (Join-Path $winDir ".verified")
+        $linuxVerified = Get-Content -Raw -LiteralPath (Join-Path $linuxDir ".verified")
+        $codeReady = (
+            $winVerified.Trim() -eq $win.checksum -and
+            $linuxVerified.Trim() -eq $linux.checksum -and
+            (Test-Path -LiteralPath (Join-Path $winDir "claude.exe")) -and
+            (Test-Path -LiteralPath (Join-Path $linuxDir "claude"))
+        )
+    }
+    catch {
+        $codeReady = $false
+    }
+}
+
+$needVm = $Force -or -not $vmReady
+$needCode = -not $SkipCode -and ($Force -or -not $codeReady)
+if (-not $needVm -and -not $needCode) {
+    Write-Host "Claude Code 和 Cowork 镜像均已是最新且通过校验"
+    exit 0
+}
 
 $assets = @()
-if (-not $SkipCode) {
-    $win = $target.code_platforms.'win32-x64'
-    $linux = $target.code_platforms.'linux-x64'
-    $assets += [PSCustomObject]@{
-        Name = "claude-win32-x64-$($target.code_version).zst"
-        Sha256 = $win.checksum
-        Size = [long]$win.size
-    }
-    $assets += [PSCustomObject]@{
-        Name = "claude-linux-x64-$($target.code_version).zst"
-        Sha256 = $linux.checksum
-        Size = [long]$linux.size
-    }
+if ($needCode) {
+    $assets += Get-CodeAssets -Target $target
 }
-foreach ($entry in $target.vm.files.PSObject.Properties) {
-    $assets += [PSCustomObject]@{
-        Name = $entry.Value.filename
-        Sha256 = $entry.Value.checksum
-        Size = [long]$entry.Value.size
-    }
+if ($needVm) {
+    $assets += Get-VmAssets -Target $target
 }
 
 foreach ($asset in $assets) {
-    $path = Join-Path $cache $asset.Name
-    $valid = $false
-    if (-not $Force -and (Test-Path -LiteralPath $path)) {
-        try {
-            Assert-File -Path $path -Sha256 $asset.Sha256 -Size $asset.Size
-            $valid = $true
-        }
-        catch {
-            Remove-Item -LiteralPath $path -Force
-        }
-    }
-    if (-not $valid) {
-        Write-Host "Downloading $($asset.Name)"
-        Invoke-Download -Url "$downloadBase/$($asset.Name)" -Destination $path
-        Assert-File -Path $path -Sha256 $asset.Sha256 -Size $asset.Size
-    }
+    Get-SourceFile -Name $asset.Name `
+        -Sha256 $asset.Sha256 `
+        -Size $asset.Size `
+        -Tag $tag -Manifest $manifest
 }
 
 Get-Process claude -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 2
-
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-if (-not $SkipCode) {
+
+if ($needCode) {
     $winRaw = Join-Path $work "claude.exe"
     $linuxRaw = Join-Path $work "claude"
     & $zstd -d -f -q (Join-Path $cache "claude-win32-x64-$($target.code_version).zst") -o $winRaw
@@ -167,22 +398,34 @@ if (-not $SkipCode) {
     }
 }
 
-$bundle = Join-Path $env:LOCALAPPDATA "Claude-3p\vm_bundles\claudevm.bundle"
-New-Item -ItemType Directory -Path $bundle -Force | Out-Null
-foreach ($entry in $target.vm.files.PSObject.Properties) {
-    $name = $entry.Name
-    $item = $entry.Value
-    $output = Join-Path $bundle $name
-    $compressed = Join-Path $cache $item.filename
-    & $zstd -d -f -q $compressed -o $output
-    if ($LASTEXITCODE -ne 0) {
-        throw "Unable to decompress $name"
+if ($needVm) {
+    New-Item -ItemType Directory -Path $bundle -Force | Out-Null
+    foreach ($entry in $target.vm.files.PSObject.Properties) {
+        $name = $entry.Name
+        $item = $entry.Value
+        $output = Join-Path $bundle $name
+        $compressed = Join-Path $cache $item.filename
+        & $zstd -d -f -q $compressed -o $output
+        if ($LASTEXITCODE -ne 0) {
+            throw "Unable to decompress $name"
+        }
+        Assert-File -Path $output -Sha256 $item.raw_checksum -Size ([long]$item.raw_size)
+        [System.IO.File]::WriteAllText((Join-Path $bundle ".$name.origin"), $target.vm.sha, $utf8)
     }
-    Assert-File -Path $output -Sha256 $item.raw_checksum -Size ([long]$item.raw_size)
-    [System.IO.File]::WriteAllText((Join-Path $bundle ".$name.origin"), $target.vm.sha, $utf8)
+
+    $marker = @{
+        vm_sha = $target.vm.sha
+        app_version = $target.app_version
+        verified_at = (Get-Date).ToUniversalTime().ToString("o")
+    } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($vmMarker, $marker, $utf8)
 }
 
-Get-ChildItem -LiteralPath $bundle -Filter "rootfs.vhdx.zst.*.partial" -File -ErrorAction SilentlyContinue |
-    Remove-Item -Force
+foreach ($name in @("claude.exe", "claude")) {
+    $raw = Join-Path $work $name
+    if (Test-Path -LiteralPath $raw) {
+        Remove-Item -LiteralPath $raw -Force
+    }
+}
 
 Write-Host "Installed Claude Desktop app $($target.app_version), Claude Code $($target.code_version), VM $($target.vm.sha)"

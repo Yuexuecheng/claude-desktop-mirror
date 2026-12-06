@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: claude-component-sync
+  cancel-in-progress: false
+
 jobs:
   mirror:
     runs-on: ubuntu-latest
@@ -71,6 +75,7 @@ jobs:
         run: |
           mkdir -p dist
           gh release download "$TAG" --dir dist --clobber
+          cp target.json SHA256SUMS.txt dist/
           ls -lh dist
 
       - name: 发布到 GitHub Release
@@ -86,22 +91,23 @@ jobs:
       - name: 安装 Gitee 上传依赖
         run: python -m pip install requests
 
-      - name: 生成 Gitee 分片
+      - name: 生成 Gitee 分片清单
         run: |
           python scripts/prepare_gitee_assets.py \
             --source dist \
             --output gitee_assets \
             --tag "$TAG"
 
-      - name: 发布到 Gitee
+      - name: 从 GitHub 自动同步到 Gitee
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_OWNER: yuexuecheng
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           if [ -z "$GITEE_TOKEN" ]; then
-            echo "GITEE_TOKEN is not configured; skipping Gitee publish"
+            echo "GITEE_TOKEN 未配置，跳过 Gitee 发布"
             exit 0
           fi
           python scripts/publish_gitee.py \
             --tag "$TAG" \
-            --assets gitee_assets
+            --assets gitee_assets \
+            --manifest gitee_assets/gitee-manifest-v2.json

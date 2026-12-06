@@ -1,19 +1,57 @@
 import argparse
+import json
 import os
-import time
 from pathlib import Path
 
 import requests
 
 
 API = "https://gitee.com/api/v5"
+MANIFEST_NAME = "gitee-manifest-v2.json"
+
+
+def redact(text: str, token: str) -> str:
+    if token:
+        text = text.replace(token, "<redacted>")
+    return text.replace("\r", " ").replace("\n", " ")[:1200]
 
 
 def request_json(session, method, path, **kwargs):
-    response = session.request(method, f"{API}{path}", timeout=60, **kwargs)
+    try:
+        response = session.request(method, f"{API}{path}", timeout=60, **kwargs)
+    except requests.RequestException as error:
+        raise RuntimeError(f"{method} {path} failed: {type(error).__name__}") from None
     if response.status_code == 404:
         return None
-    response.raise_for_status()
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"{method} {path} returned HTTP {response.status_code}: "
+            f"{redact(response.text, getattr(session, 'redact_token', ''))}"
+        )
+    try:
+        return response.json()
+    except ValueError:
+        raise RuntimeError(f"{method} {path} returned invalid JSON") from None
+
+
+def upload_file(session, owner: str, repo_name: str, release_id: int, path: Path):
+    url = f"{API}/repos/{owner}/{repo_name}/releases/{release_id}/attach_files"
+    try:
+        with path.open("rb") as stream:
+            response = session.post(
+                url,
+                files={"file": (path.name, stream)},
+                timeout=(30, 900),
+            )
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"Upload {path.name} failed: {type(error).__name__}"
+        ) from None
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"Upload {path.name} returned HTTP {response.status_code}: "
+            f"{redact(response.text, getattr(session, 'redact_token', ''))}"
+        )
     return response.json()
 
 
@@ -21,7 +59,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tag", required=True)
     parser.add_argument("--assets", required=True, type=Path)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument(
+        "--owner",
+        default=os.environ.get("GITEE_OWNER", "yuexuecheng"),
+    )
     parser.add_argument("--repo-name", default="claude-desktop-mirror")
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     token = os.environ.get("GITEE_TOKEN", "").strip()
@@ -29,104 +73,125 @@ def main() -> None:
         raise RuntimeError("GITEE_TOKEN is not configured")
 
     session = requests.Session()
-    params = {"access_token": token}
-    user = request_json(session, "GET", "/user", params=params)
-    if not user:
-        raise RuntimeError("Unable to read Gitee user")
-    owner = user["login"]
+    session.headers.update({"Authorization": f"token {token}"})
+    session.redact_token = token
 
     repo = request_json(
         session,
         "GET",
-        f"/repos/{owner}/{args.repo_name}",
-        params=params,
+        f"/repos/{args.owner}/{args.repo_name}",
     )
     if not repo:
+        raise RuntimeError(
+            f"Unable to read Gitee repository {args.owner}/{args.repo_name}"
+        )
+    if repo.get("private"):
         request_json(
             session,
-            "POST",
-            "/user/repos",
-            params=params,
+            "PATCH",
+            f"/repos/{args.owner}/{args.repo_name}",
             data={
                 "name": args.repo_name,
                 "description": "Verified Claude Desktop Code and Cowork component mirror",
-                "auto_init": "true",
+                "public": "1",
                 "private": "false",
-                "has_issues": "false",
-                "has_wiki": "false",
             },
         )
-        time.sleep(3)
-        repo = request_json(
-            session,
-            "GET",
-            f"/repos/{owner}/{args.repo_name}",
-            params=params,
-        )
-    if not repo:
-        raise RuntimeError("Unable to create or read Gitee repository")
+
+    manifest_path = args.manifest or (args.assets / MANIFEST_NAME)
+    manifest = None
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    groups = manifest.get("groups", {}) if manifest else {"main": {"tag": args.tag}}
+    if "main" not in groups:
+        groups["main"] = {"tag": args.tag}
 
     branch = repo.get("default_branch", "master")
-    release = request_json(
-        session,
-        "GET",
-        f"/repos/{owner}/{args.repo_name}/releases/tags/{args.tag}",
-        params=params,
-    )
-    if not release:
+    release_by_group = {}
+    for group, group_info in groups.items():
+        release_tag = group_info.get("tag", args.tag)
         release = request_json(
             session,
-            "POST",
-            f"/repos/{owner}/{args.repo_name}/releases",
-            params=params,
-            data={
-                "tag_name": args.tag,
-                "name": args.tag,
-                "body": (
-                    "Anthropic official components verified by SHA256. "
-                    "Large files are stored as 64 MiB parts; "
-                    "gitee-manifest.json contains part and whole-file checksums."
-                ),
-                "target_commitish": branch,
-                "prerelease": "false",
-            },
+            "GET",
+            f"/repos/{args.owner}/{args.repo_name}/releases/tags/{release_tag}",
         )
-    if not release:
-        raise RuntimeError("Unable to create Gitee release")
+        if not release:
+            if args.dry_run:
+                print(f"Would create Gitee release {release_tag}")
+                release_by_group[group] = None
+                continue
+            release = request_json(
+                session,
+                "POST",
+                f"/repos/{args.owner}/{args.repo_name}/releases",
+                data={
+                    "tag_name": release_tag,
+                    "name": release_tag,
+                    "body": (
+                        "Anthropic official components verified by SHA256. "
+                        "Large files are split into verified parts; "
+                        f"download {MANIFEST_NAME} for file and part checksums."
+                    ),
+                    "target_commitish": branch,
+                    "prerelease": "false",
+                },
+            )
+        if not release:
+            raise RuntimeError(f"Unable to create or read Gitee release {release_tag}")
+        release_by_group[group] = release
 
-    release_id = release["id"]
-    existing = request_json(
-        session,
-        "GET",
-        f"/repos/{owner}/{args.repo_name}/releases/{release_id}/attach_files",
-        params={**params, "per_page": 100},
-    ) or []
-    existing_names = {item["name"] for item in existing}
+    required_by_group = {group: [] for group in groups}
+    if manifest:
+        for file_info in manifest.get("files", {}).values():
+            for part in file_info.get("parts", []):
+                group = part.get("group", "main")
+                required_by_group.setdefault(group, []).append(part["name"])
 
-    for path in sorted(args.assets.iterdir()):
-        if not path.is_file() or path.name in existing_names:
+    for group in groups:
+        if release_by_group[group] is None:
             continue
-        print(f"Uploading {path.name} ({path.stat().st_size} bytes)")
-        for attempt in range(1, 4):
-            try:
-                with path.open("rb") as stream:
-                    response = session.post(
-                        (
-                            f"{API}/repos/{owner}/{args.repo_name}/releases/"
-                            f"{release_id}/attach_files"
-                        ),
-                        params=params,
-                        files={"file": (path.name, stream)},
-                        timeout=(30, 300),
-                    )
-                response.raise_for_status()
-                break
-            except Exception:
-                if attempt == 3:
-                    raise
-                time.sleep(5 * attempt)
+        release_id = release_by_group[group]["id"]
+        existing = request_json(
+            session,
+            "GET",
+            f"/repos/{args.owner}/{args.repo_name}/releases/{release_id}/attach_files",
+            params={"per_page": 100},
+        ) or []
+        existing_names = {item["name"] for item in existing}
 
-    print(f"Gitee mirror ready: https://gitee.com/{owner}/{args.repo_name}")
+        names = required_by_group.get(group, [])
+        if group == "main" and manifest_path.exists():
+            names = [*names, MANIFEST_NAME]
+        for name in dict.fromkeys(names):
+            if name in existing_names:
+                continue
+            path = args.assets / name
+            if not path.is_file():
+                raise RuntimeError(f"Missing local Gitee asset: {path}")
+            if args.dry_run:
+                print(f"Would upload {group}/{name}")
+                continue
+            print(f"Uploading {group}/{name} ({path.stat().st_size} bytes)")
+            upload_file(session, args.owner, args.repo_name, release_id, path)
+
+        if (
+            group != "main"
+            and manifest_path.exists()
+            and MANIFEST_NAME not in existing_names
+        ):
+            if args.dry_run:
+                print(f"Would upload {group}/{MANIFEST_NAME}")
+                continue
+            print(f"Uploading {group}/{MANIFEST_NAME}")
+            upload_file(
+                session,
+                args.owner,
+                args.repo_name,
+                release_id,
+                manifest_path,
+            )
+
+    print(f"Gitee mirror ready: https://gitee.com/{args.owner}/{args.repo_name}")
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ def parse_vm_manifest(text: str) -> dict:
     for name in ("rootfs.vhdx", "vmlinuz", "initrd"):
         pattern = re.compile(
             rf'\{{name:"{re.escape(name)}",checksum:"([0-9a-f]{{64}})","?'
-            rf'size:(\d+).*?rawChecksum:"([0-9a-f]{{64}})",rawSize:(\d+)',
+            rf'size:(\d+).*?rawChecksum:"([0-9a-f]{{64}})","?rawSize:(\d+)',
             re.S,
         )
         match = pattern.search(platform_block)
